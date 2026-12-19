@@ -12,7 +12,7 @@
 
 **Live Backend API:** https://cloudmind-ai-mycd.onrender.com  
 **Swagger API Docs:** https://cloudmind-ai-mycd.onrender.com/docs  
-**Live Frontend:** *(Add your Vercel URL here)*
+
 
 > **Data Disclosure:** All cloud infrastructure records, utilization metrics, cost figures, 4-week simulation scenarios, and interaction progression curves in this repository are **synthetic demonstration data**. No real AWS credentials or live cloud billing accounts are accessed.
 
