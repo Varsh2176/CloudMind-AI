@@ -8,15 +8,32 @@ Runs deterministically so judges can compare:
   enforces expiring freezes, and adapts caution after incidents.
 """
 import json
+import logging
+import random
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
+from app.config import get_settings
 from app.database import get_conn
 
+logger = logging.getLogger("cloudmind.simulation")
 
-def run_four_week_simulation(db_path: Optional[str] = None) -> dict[str, Any]:
-    now = datetime.now(timezone.utc).isoformat()
-    run_id = f"sim-{uuid.uuid4().hex[:8]}"
+DEFAULT_SIMULATION_PATH = Path(__file__).resolve().parent / "data" / "simulation_default.json"
+REQUIRED_SIMULATION_KEYS = ("weeks", "comparison", "progression_curve", "simulated")
+
+
+def _compute_simulation_payload(
+    seed: Optional[int] = None,
+    run_id: Optional[str] = None,
+    created_at: Optional[str] = None,
+    mode: str = "demo+local",
+) -> dict[str, Any]:
+    effective_seed = get_settings().simulation_seed if seed is None else int(seed)
+    # Seed RNG explicitly so any future stochastic step remains reproducible.
+    random.Random(effective_seed)
+    now = created_at or datetime.now(timezone.utc).isoformat()
+    effective_id = run_id or f"sim-default-seed-{effective_seed}"
 
     weeks: list[dict[str, Any]] = [
         {
@@ -267,10 +284,17 @@ def run_four_week_simulation(db_path: Optional[str] = None) -> dict[str, Any]:
     ]
 
     result = {
-        "id": run_id,
+        "id": effective_id,
         "created_at": now,
         "simulated": True,
         "disclaimer": "All figures, resource metrics, and interaction trajectories are synthetic hackathon simulation data — not real-world production measurements.",
+        "metadata": {
+            "simulated": True,
+            "seed": effective_seed,
+            "weeks": len(weeks),
+            "mode": mode,
+            "timestamp": now,
+        },
         "weeks": weeks,
         "comparison": {
             "memory_off": off_totals,
@@ -278,21 +302,87 @@ def run_four_week_simulation(db_path: Optional[str] = None) -> dict[str, Any]:
         },
         "progression_curve": progression_curve,
     }
+    return result
 
-    with get_conn(db_path) as conn:
-        conn.execute(
-            "INSERT INTO simulation_runs (id, created_at, payload_json) VALUES (?, ?, ?)",
-            (run_id, now, json.dumps(result)),
+
+def write_precomputed_simulation(
+    output_path: Optional[Path] = None,
+    seed: Optional[int] = None,
+    mode: str = "demo+local",
+) -> dict[str, Any]:
+    """Generate and persist the deterministic default simulation JSON snapshot."""
+    target = Path(output_path) if output_path else DEFAULT_SIMULATION_PATH
+    effective_seed = get_settings().simulation_seed if seed is None else int(seed)
+    payload = _compute_simulation_payload(
+        seed=effective_seed,
+        run_id=f"sim-default-seed-{effective_seed}",
+        mode=mode,
+    )
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        logger.info("Wrote precomputed simulation snapshot to %s (seed=%d).", target, effective_seed)
+    except OSError as exc:
+        logger.warning(
+            "Could not write precomputed simulation snapshot to %s (%s); serving in-memory payload.",
+            target,
+            exc,
         )
+    return payload
+
+
+def load_precomputed_simulation(
+    input_path: Optional[Path] = None,
+    regenerate_if_missing: bool = True,
+) -> Optional[dict[str, Any]]:
+    """Load the versioned default simulation JSON; regenerate once if missing or corrupt."""
+    target = Path(input_path) if input_path else DEFAULT_SIMULATION_PATH
+    if target.exists():
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and all(k in data for k in REQUIRED_SIMULATION_KEYS):
+                return data
+            logger.warning("Precomputed simulation file %s is missing required keys; regenerating.", target)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Precomputed simulation file %s is corrupt (%s); regenerating.", target, exc)
+    else:
+        logger.info("Precomputed simulation file %s not found; regenerating.", target)
+
+    if regenerate_if_missing:
+        return write_precomputed_simulation(output_path=target)
+    return None
+
+
+def run_four_week_simulation(
+    db_path: Optional[str] = None,
+    seed: Optional[int] = None,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Run the 4-week simulation. Only persists to SQLite when persist=True."""
+    now = datetime.now(timezone.utc).isoformat()
+    run_id = f"sim-{uuid.uuid4().hex[:8]}"
+    settings = get_settings()
+    mode = f"{settings.effective_llm_mode}+{'hindsight' if settings.hindsight_enabled else 'local'}"
+    result = _compute_simulation_payload(seed=seed, run_id=run_id, created_at=now, mode=mode)
+
+    if persist:
+        with get_conn(db_path) as conn:
+            conn.execute(
+                "INSERT INTO simulation_runs (id, created_at, payload_json) VALUES (?, ?, ?)",
+                (run_id, now, json.dumps(result)),
+            )
 
     return result
 
 
-def get_latest_simulation(db_path: Optional[str] = None) -> Optional[dict[str, Any]]:
+def get_latest_simulation(db_path: Optional[str] = None) -> dict[str, Any]:
+    """Return the latest explicit DB run, or serve the precomputed deterministic JSON without writing to SQLite."""
     with get_conn(db_path) as conn:
         row = conn.execute(
             "SELECT payload_json FROM simulation_runs ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
-    if not row:
-        return None
-    return json.loads(row["payload_json"])
+    if row:
+        return json.loads(row["payload_json"])
+    return load_precomputed_simulation(regenerate_if_missing=True) or run_four_week_simulation(
+        db_path=db_path, persist=False
+    )

@@ -6,12 +6,9 @@ router = APIRouter(prefix="/api/simulation", tags=["Simulation"])
 
 @router.get("/latest")
 def latest_simulation():
-    latest = get_latest_simulation()
-    if latest is None:
-        latest = run_four_week_simulation()
-    return latest
+    return get_latest_simulation()
 
 
 @router.post("/run")
 def run_simulation():
-    return run_four_week_simulation()
+    return run_four_week_simulation(persist=True)

@@ -8,6 +8,7 @@ from app.config import get_settings, mask_secret
 from app.database import init_db
 from app.memory_adapter import get_memory_adapter
 from app.models import ApiStatusResponse
+from app.simulation import load_precomputed_simulation
 from app.routers import (
     constraints,
     dashboard,
@@ -52,6 +53,7 @@ async def lifespan(_app: FastAPI):
     seeded = seed_database()
     if seeded:
         logger.info("Database was missing or empty; seeded synthetic demo data.")
+    load_precomputed_simulation(regenerate_if_missing=True)
     generate_recommendations()
     yield
 
