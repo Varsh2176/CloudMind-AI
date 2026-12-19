@@ -9,7 +9,8 @@ logger = logging.getLogger("cloudmind.config")
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
-ALLOWED_LLM_PROVIDERS = ("demo", "grok", "openai", "openai-compatible")
+ALLOWED_LLM_PROVIDERS = ("demo", "grok", "groq", "openai", "openai-compatible")
+EXTERNAL_LLM_PROVIDERS = ("grok", "groq", "openai", "openai-compatible")
 ALLOWED_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
@@ -136,7 +137,7 @@ class Settings(BaseSettings):
     @property
     def effective_llm_mode(self) -> str:
         provider = self.llm_provider.lower().strip()
-        if provider in ("grok", "openai", "openai-compatible"):
+        if provider in EXTERNAL_LLM_PROVIDERS:
             if self.llm_api_key.strip():
                 return provider
             return "demo"
@@ -145,7 +146,7 @@ class Settings(BaseSettings):
     @property
     def llm_fallback_reason(self) -> str | None:
         provider = self.llm_provider.lower().strip()
-        if provider in ("grok", "openai", "openai-compatible") and not self.llm_api_key.strip():
+        if provider in EXTERNAL_LLM_PROVIDERS and not self.llm_api_key.strip():
             return f"LLM_PROVIDER={provider!r} requested but LLM_API_KEY is missing; falling back to 'demo'."
         return None
 

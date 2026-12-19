@@ -9,17 +9,25 @@ async function request(path, options = {}) {
     },
     ...options,
   })
+  const contentType = res.headers.get('content-type') || ''
   if (!res.ok) {
     let detail = `Request failed (${res.status})`
-    try {
-      const body = await res.json()
-      if (body && body.detail) {
-        detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+    if (contentType.includes('application/json')) {
+      try {
+        const body = await res.json()
+        if (body && body.detail) {
+          detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+        }
+      } catch {
+        // ignore json parse error
       }
-    } catch {
-      // ignore json parse error
     }
     throw new Error(detail)
+  }
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      `Expected JSON from API (${url}), got ${contentType || 'non-JSON response'}. Verify VITE_API_URL is set to the Render backend URL and redeploy.`
+    )
   }
   return res.json()
 }

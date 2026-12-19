@@ -104,6 +104,7 @@ def health():
         details={
             "hindsight_enabled": settings.hindsight_enabled,
             "hindsight_base_url": settings.hindsight_base_url if settings.hindsight_enabled else None,
+            "hindsight_auth_error": getattr(adapter, "auth_error", None),
             "llm_fallback_reason": settings.llm_fallback_reason,
             "cors_origins_count": len(settings.cors_origin_list),
         },

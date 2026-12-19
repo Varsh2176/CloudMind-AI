@@ -30,7 +30,7 @@ services:
       - key: HINDSIGHT_ENABLED
         value: "false"
       - key: HINDSIGHT_BASE_URL
-        value: http://localhost:8888
+        value: https://api.hindsight.ai
       - key: HINDSIGHT_API_KEY
         sync: false
       - key: HINDSIGHT_BANK_ID

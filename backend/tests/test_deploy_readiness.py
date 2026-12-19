@@ -4,12 +4,16 @@ import os
 import tempfile
 from pathlib import Path
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import DEFAULT_CORS_ORIGINS, get_settings, mask_secret
-from app.database import get_conn
-from app.memory_adapter import get_memory_adapter
+from app.config import DEFAULT_CORS_ORIGINS, Settings, get_settings, mask_secret
+from app.database import get_conn, init_db
+from app.memory_adapter import HindsightMemoryAdapter, get_memory_adapter, reset_memory_adapter_cache
+from app.seed import seed_database
 from app.simulation import (
     _compute_simulation_payload,
     load_precomputed_simulation,
@@ -21,6 +25,8 @@ def _clear_cloudmind_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key.startswith(("APP_", "LOG_", "SIMULATION_", "DATABASE_", "CORS_", "LLM_", "HINDSIGHT_")):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    reset_memory_adapter_cache()
     get_settings.cache_clear()
 
 
@@ -176,3 +182,144 @@ def test_mask_secret_never_exposes_full_key():
     masked = mask_secret("example-placeholder-value-1234")
     assert masked == "***1234"
     assert "placeholder" not in masked
+
+
+def test_hindsight_auth_failure_falls_back_and_closes_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    reset_memory_adapter_cache()
+
+    class _UnauthorizedError(Exception):
+        status = 401
+
+    fake_client = MagicMock()
+    fake_client.get_bank_config.side_effect = _UnauthorizedError("Unauthorized")
+
+    with patch("hindsight_client.Hindsight", return_value=fake_client):
+        adapter = HindsightMemoryAdapter(
+            base_url="https://api.hindsight.ai",
+            api_key="hsk_invalid_test",
+            bank_id="cloudmind-finops-prod",
+            db_path=str(tmp_path / "auth_fail.db"),
+        )
+
+    assert adapter.mode == "local_fallback"
+    assert adapter.auth_error == "HTTP 401 authentication failure"
+    assert adapter._client is None
+    fake_client.get_bank_config.assert_called_once_with(bank_id="cloudmind-finops-prod")
+    fake_client.close.assert_called_once()
+
+
+def test_hindsight_live_retain_recall_reflect_and_fallbacks(tmp_path: Path):
+    reset_memory_adapter_cache()
+    db_file = str(tmp_path / "hs_live.db")
+    init_db(db_file)
+    seed_database(db_file, force=True)
+
+    fake_client = MagicMock()
+    fake_client.get_bank_config.return_value = {"bank_id": "cloudmind-finops-prod", "config": {}}
+    fake_client.retain.return_value = SimpleNamespace(success=True)
+    fake_client.recall.return_value = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="hs-mem-1",
+                text="payments-db handles month-end settlement spikes",
+                type="world",
+                tags=["payments", "settlement"],
+                proof_count=2,
+                scores=SimpleNamespace(final=0.92),
+                metadata={"resource_name": "payments-db", "team": "Payments"},
+            ),
+            SimpleNamespace(
+                id="hs-mem-2",
+                text="Payments DBs should not be downsized without check",
+                type="observation",
+                tags=["payments", "belief"],
+                proof_count=3,
+                scores=SimpleNamespace(final=0.88),
+                metadata={"team": "Payments"},
+            ),
+        ]
+    )
+    fake_client.reflect.return_value = SimpleNamespace(text="Avoid downsizing payments-db due to settlement spikes.")
+
+    with patch("hindsight_client.Hindsight", return_value=fake_client):
+        adapter = HindsightMemoryAdapter(
+            base_url="https://api.hindsight.ai/",
+            api_key="hsk_valid_mock_key",
+            bank_id="cloudmind-finops-prod",
+            db_path=db_file,
+        )
+
+    assert adapter.mode == "hindsight_live"
+    assert adapter.auth_error is None
+    assert adapter.base_url == "https://api.hindsight.ai"
+
+    # retain stores both locally and remotely
+    retained = adapter.retain(
+        memory_type="experience",
+        content="Rejected downsizing payments-db",
+        resource_name="payments-db",
+        team="Payments",
+        tags=["payments"],
+    )
+    assert retained["adapter_source"] == "hindsight"
+    fake_client.retain.assert_called_once()
+
+    # recall maps SDK RecallResult objects into CloudMind format
+    recalled = adapter.recall(query="payments settlement", memory_types=["fact", "belief"], limit=5)
+    assert len(recalled) == 2
+    assert recalled[0]["id"] == "hs-mem-1"
+    assert recalled[0]["memory_type"] == "fact"  # world -> fact
+    assert recalled[0]["content"] == "payments-db handles month-end settlement spikes"
+    assert recalled[0]["adapter_source"] == "hindsight"
+    assert recalled[0]["relevance_score"] == 0.92
+    assert recalled[0]["evidence_count"] == 2
+    assert recalled[1]["memory_type"] == "belief"  # observation -> belief
+    call_kwargs = fake_client.recall.call_args.kwargs
+    assert call_kwargs["types"] == ["observation", "world"]
+
+    # recall handles empty remote results by falling back to SQLite safely
+    fake_client.recall.return_value = SimpleNamespace(results=[])
+    fallback_empty = adapter.recall(query="payments settlement", limit=5)
+    assert len(fallback_empty) >= 1
+    assert fallback_empty[0]["adapter_source"] == "local"
+
+    # recall handles remote exceptions by falling back to SQLite safely
+    fake_client.recall.side_effect = RuntimeError("timeout")
+    fallback_err = adapter.recall(query="payments settlement", limit=5)
+    assert len(fallback_err) >= 1
+    assert fallback_err[0]["adapter_source"] == "local"
+
+    # reflect returns remote synthesis
+    reflected = adapter.reflect(query="Should I downsize payments-db?")
+    assert reflected["adapter_mode"] == "hindsight_live"
+    assert "settlement spikes" in reflected["synthesis"]
+
+    # reflect falls back on empty text
+    fake_client.reflect.return_value = SimpleNamespace(text="   ")
+    reflected_empty = adapter.reflect(query="payments settlement")
+    assert reflected_empty["adapter_mode"] == "hindsight_live"
+    assert reflected_empty["synthesis"]
+
+    # reflect falls back on exception
+    fake_client.reflect.side_effect = RuntimeError("network error")
+    reflected_err = adapter.reflect(query="payments settlement")
+    assert reflected_err["synthesis"]
+
+    adapter.close()
+    fake_client.close.assert_called_once()
+
+
+def test_groq_provider_supported_and_requires_key(monkeypatch: pytest.MonkeyPatch):
+    _clear_cloudmind_env(monkeypatch)
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("LLM_API_KEY", "")
+    get_settings.cache_clear()
+    s = get_settings()
+    assert s.llm_provider == "groq"
+    assert s.effective_llm_mode == "demo"
+    assert s.llm_fallback_reason is not None
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key-placeholder")
+    get_settings.cache_clear()
+    assert get_settings().effective_llm_mode == "groq"
+    get_settings.cache_clear()
