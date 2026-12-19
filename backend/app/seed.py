@@ -5,10 +5,10 @@ All resources, costs, and metrics are clearly simulated for hackathon demonstrat
 import json
 from datetime import datetime, timezone
 from typing import Optional
+from app.config import get_settings
 from app.database import get_conn
 
 DEFAULT_EVAL_DATE = "2026-12-18"
-BANK_ID = "cloudmind-finops-prod"
 
 
 def _now_iso() -> str:
@@ -328,6 +328,7 @@ def seed_database(db_path: Optional[str] = None, force: bool = False) -> bool:
     Returns True if fresh seed was applied.
     """
     now = _now_iso()
+    bank_id = get_settings().hindsight_bank_id
     with get_conn(db_path) as conn:
         existing = conn.execute("SELECT COUNT(*) as cnt FROM resources").fetchone()["cnt"]
         if existing > 0 and not force:
@@ -435,7 +436,7 @@ def seed_database(db_path: Optional[str] = None, force: bool = False) -> bool:
                     adapter_source, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?)
                 """,
-                (mid, BANK_ID, mtype, content, res_name, team, wl, json.dumps(tags), conf, ev, now, now),
+                (mid, bank_id, mtype, content, res_name, team, wl, json.dumps(tags), conf, ev, now, now),
             )
 
         # 3. Seed realistic prior experiences, decisions, constraints & beliefs so the dashboard
@@ -728,7 +729,7 @@ def seed_database(db_path: Optional[str] = None, force: bool = False) -> bool:
                     adapter_source, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, ?)
                 """,
-                (mid, BANK_ID, mtype, content, res_name, team, wl, json.dumps(tags), conf, ev, ts, ts),
+                (mid, bank_id, mtype, content, res_name, team, wl, json.dumps(tags), conf, ev, ts, ts),
             )
 
         conn.execute(

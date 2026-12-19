@@ -1,9 +1,13 @@
 import json
+import logging
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Generator, Optional
 from app.config import get_settings
+
+logger = logging.getLogger("cloudmind.database")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS resources (
@@ -138,8 +142,24 @@ def get_db_path(override: Optional[str] = None) -> Path:
     if not path.is_absolute():
         backend_root = Path(__file__).resolve().parent.parent
         path = backend_root / path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Verify directory is writable if DB does not exist yet
+        if not path.exists():
+            test_file = path.parent / ".cloudmind_write_check"
+            test_file.touch(exist_ok=True)
+            test_file.unlink(missing_ok=True)
+        return path
+    except OSError as exc:
+        fallback = Path(tempfile.gettempdir()) / "cloudmind_ai" / path.name
+        fallback.parent.mkdir(parents=True, exist_ok=True)
+        logger.warning(
+            "Database path %s is not writable (%s); falling back to %s.",
+            path,
+            exc,
+            fallback,
+        )
+        return fallback
 
 
 @contextmanager

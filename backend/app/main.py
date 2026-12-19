@@ -1,8 +1,10 @@
+import logging
+import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.agent_engine import generate_recommendations
-from app.config import get_settings
+from app.config import get_settings, mask_secret
 from app.database import init_db
 from app.memory_adapter import get_memory_adapter
 from app.models import ApiStatusResponse
@@ -18,52 +20,90 @@ from app.routers import (
 from app.seed import seed_database
 
 
+def _configure_logging(level_name: str) -> None:
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+            stream=sys.stdout,
+        )
+    else:
+        root.setLevel(level)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    _configure_logging(settings.log_level)
+    logger = logging.getLogger("cloudmind.main")
+    if settings.llm_fallback_reason:
+        logger.warning("%s", settings.llm_fallback_reason)
+    logger.info(
+        "Starting CloudMind AI (env=%s, llm_mode=%s, llm_key=%s, hindsight_enabled=%s, bank_id=%s)",
+        settings.app_env,
+        settings.effective_llm_mode,
+        mask_secret(settings.llm_api_key),
+        settings.hindsight_enabled,
+        settings.hindsight_bank_id,
+    )
     init_db()
-    seed_database()
+    seeded = seed_database()
+    if seeded:
+        logger.info("Database was missing or empty; seeded synthetic demo data.")
     generate_recommendations()
     yield
 
 
-settings = get_settings()
-app = FastAPI(
-    title=settings.app_name,
-    version="1.0.0",
-    description="Intelligent FinOps agent that learns operational constraints from engineering decisions.",
-    lifespan=lifespan,
-)
+def _create_app() -> FastAPI:
+    settings = get_settings()
+    _configure_logging(settings.log_level)
+    application = FastAPI(
+        title=settings.app_name,
+        version="1.0.0",
+        description="Intelligent FinOps agent that learns operational constraints from engineering decisions.",
+        lifespan=lifespan,
+    )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-app.include_router(dashboard.router)
-app.include_router(resources.router)
-app.include_router(recommendations.router)
-app.include_router(memory.router)
-app.include_router(constraints.router)
-app.include_router(decisions.router)
-app.include_router(simulation.router)
+    application.include_router(dashboard.router)
+    application.include_router(resources.router)
+    application.include_router(recommendations.router)
+    application.include_router(memory.router)
+    application.include_router(constraints.router)
+    application.include_router(decisions.router)
+    application.include_router(simulation.router)
+    return application
+
+
+app = _create_app()
 
 
 @app.get("/api/health", response_model=ApiStatusResponse, tags=["System"])
 def health():
+    settings = get_settings()
     adapter = get_memory_adapter()
+    llm_mode = settings.effective_llm_mode
     return ApiStatusResponse(
         status="ok",
-        llm_mode=settings.effective_llm_mode,
-        llm_model=settings.llm_model if settings.effective_llm_mode != "demo" else "deterministic-demo-extractor",
+        llm_mode=llm_mode,
+        llm_model=settings.llm_model if llm_mode != "demo" else "deterministic-demo-extractor",
         memory_mode=adapter.mode,
         hindsight_bank_id=adapter.bank_id,
         simulated_data=True,
         details={
             "hindsight_enabled": settings.hindsight_enabled,
             "hindsight_base_url": settings.hindsight_base_url if settings.hindsight_enabled else None,
+            "llm_fallback_reason": settings.llm_fallback_reason,
+            "cors_origins_count": len(settings.cors_origin_list),
         },
     )
 

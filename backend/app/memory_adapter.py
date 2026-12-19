@@ -13,12 +13,16 @@ is unreachable, this module transparently uses `LocalMemoryAdapter` backed by SQ
 reporting `adapter_mode="local"` so the UI never fakes a live Hindsight connection.
 """
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
-from app.config import get_settings
+import httpx
+from app.config import get_settings, mask_secret
 from app.database import get_conn, rows_to_dicts
+
+logger = logging.getLogger("cloudmind.memory")
 
 
 def _now_iso() -> str:
@@ -239,16 +243,64 @@ class HindsightMemoryAdapter(LocalMemoryAdapter):
         self.mode = "local_fallback"
         self._init_remote_client()
 
+    def _is_server_reachable(self) -> bool:
+        try:
+            with httpx.Client(timeout=1.5) as probe:
+                probe.get(self.base_url.rstrip("/"))
+            return True
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Hindsight server at %s is unreachable (%s, key=%s); falling back to local SQLite memory.",
+                self.base_url,
+                type(exc).__name__,
+                mask_secret(self.api_key),
+            )
+            return False
+
     def _init_remote_client(self) -> None:
+        if not self.base_url.strip():
+            logger.warning(
+                "HINDSIGHT_ENABLED=true but HINDSIGHT_BASE_URL is empty; falling back to local SQLite memory."
+            )
+            self._client = None
+            self.mode = "local_fallback"
+            return
         try:
             from hindsight_client import Hindsight  # type: ignore
+        except ImportError:
+            logger.warning(
+                "HINDSIGHT_ENABLED=true but optional package 'hindsight-client' is not installed; falling back to local SQLite memory."
+            )
+            self._client = None
+            self.mode = "local_fallback"
+            return
+        except Exception as exc:
+            logger.warning(
+                "Failed to import 'hindsight-client' (%s); falling back to local SQLite memory.",
+                type(exc).__name__,
+            )
+            self._client = None
+            self.mode = "local_fallback"
+            return
 
+        if not self._is_server_reachable():
+            self._client = None
+            self.mode = "local_fallback"
+            return
+
+        try:
             kwargs: dict[str, Any] = {"base_url": self.base_url}
             if self.api_key:
                 kwargs["api_key"] = self.api_key
             self._client = Hindsight(**kwargs)
             self.mode = "hindsight_live"
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Failed to initialize Hindsight client for %s (%s, key=%s); falling back to local SQLite memory.",
+                self.base_url,
+                type(exc).__name__,
+                mask_secret(self.api_key),
+            )
             self._client = None
             self.mode = "local_fallback"
 
@@ -286,8 +338,11 @@ class HindsightMemoryAdapter(LocalMemoryAdapter):
                         (local_rec["id"],),
                     )
                 local_rec["adapter_source"] = "hindsight"
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Hindsight retain failed (%s); memory remains persisted in local SQLite.",
+                    type(exc).__name__,
+                )
         return local_rec
 
     def reflect(self, query: str) -> dict[str, Any]:
@@ -298,14 +353,17 @@ class HindsightMemoryAdapter(LocalMemoryAdapter):
                 base["adapter_mode"] = "hindsight_live"
                 base["synthesis"] = str(getattr(remote, "text", remote))
                 return base
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Hindsight reflect failed (%s); falling back to local SQLite reflection.",
+                    type(exc).__name__,
+                )
         return super().reflect(query)
 
 
 def get_memory_adapter(db_path: Optional[str] = None) -> LocalMemoryAdapter:
     settings = get_settings()
-    if settings.hindsight_enabled and settings.hindsight_base_url:
+    if settings.hindsight_enabled:
         return HindsightMemoryAdapter(
             base_url=settings.hindsight_base_url,
             api_key=settings.hindsight_api_key,

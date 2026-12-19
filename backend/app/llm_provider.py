@@ -7,13 +7,16 @@ Supports:
 - Transparent Demo Mode (deterministic rule-based extractor) when API keys are absent.
 """
 import json
+import logging
 import re
 from datetime import datetime
 from typing import Any, Optional
 import httpx
 from pydantic import ValidationError
-from app.config import get_settings
+from app.config import get_settings, mask_secret
 from app.models import ExtractedConstraint
+
+logger = logging.getLogger("cloudmind.llm")
 
 MONTH_MAP = {
     "january": 1, "jan": 1,
@@ -148,6 +151,8 @@ async def extract_constraint_from_explanation(
     mode = settings.effective_llm_mode
 
     if mode == "demo" or not explanation.strip():
+        if mode == "demo" and settings.llm_fallback_reason:
+            logger.warning("%s", settings.llm_fallback_reason)
         extracted = _rule_based_extract(
             explanation=explanation,
             resource_name=resource_name,
@@ -210,7 +215,14 @@ async def extract_constraint_from_explanation(
             parsed.setdefault("team", team)
             validated = ExtractedConstraint.model_validate(parsed)
             return validated, mode
-    except (httpx.HTTPError, KeyError, json.JSONDecodeError, ValidationError):
+    except (httpx.HTTPError, KeyError, json.JSONDecodeError, ValidationError) as exc:
+        logger.warning(
+            "External LLM call failed (provider=%s, model=%s, key=%s, error=%s); falling back to demo extractor.",
+            mode,
+            settings.llm_model,
+            mask_secret(settings.llm_api_key),
+            type(exc).__name__,
+        )
         # Safe fallback to validated local extraction if external LLM call or JSON validation fails
         fallback = _rule_based_extract(
             explanation=explanation,
